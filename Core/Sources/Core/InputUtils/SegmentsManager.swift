@@ -176,7 +176,7 @@ public final class SegmentsManager {
             return .off
         }
         return .on(
-            weight: self.zenzaiModelURL,
+            weight: self.zenzaiModelResourceURL.absoluteURL,
             inferenceLimit: Config.ZenzaiInferenceLimit().value,
             requestRichCandidates: requestRichCandidates,
             personalizationMode: self.zenzaiPersonalizationMode,
@@ -191,10 +191,8 @@ public final class SegmentsManager {
         )
     }
 
-    private var zenzaiModelURL: URL {
-        self.resourcesDirectoryURL
-            .appendingPathComponent("ggml-model-Q5_K_M.gguf", isDirectory: false)
-            .absoluteURL
+    private var zenzaiModelResourceURL: URL {
+        self.resourcesDirectoryURL.appendingPathComponent("ggml-model-Q5_K_M.gguf", isDirectory: false)
     }
 
     private var resourcesDirectoryURL: URL {
@@ -608,11 +606,18 @@ public final class SegmentsManager {
         guard self.context.useZenzai, !status.isEmpty else {
             return
         }
-        let modelURL = self.zenzaiModelURL
+        let resourceURL = self.zenzaiModelResourceURL
+        let modelURL = resourceURL.absoluteURL
         let loadedStatus = "load \(modelURL.absoluteString)"
         let modelLoaded = status == loadedStatus
         if status != self.lastLoggedZenzaiStatus {
             self.lastLoggedZenzaiStatus = status
+            let originalPath = resourceURL.path(percentEncoded: false)
+            let loaderPath = modelURL.path(percentEncoded: false)
+            let workingDirectory = FileManager.default.currentDirectoryPath
+            Self.zenzaiLogger.notice(
+                "Zenzai model paths: beforeAbsoluteURL=\(originalPath, privacy: .public) loaderPath=\(loaderPath, privacy: .public) cwd=\(workingDirectory, privacy: .public)"
+            )
             let attributes = try? modelURL.resourceValues(forKeys: [.fileSizeKey, .isReadableKey])
             let bytes = attributes?.fileSize ?? -1
             let readable = attributes?.isReadable == true
