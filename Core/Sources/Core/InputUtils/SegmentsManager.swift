@@ -1,8 +1,16 @@
 import Foundation
 import KanaKanjiConverterModuleWithDefaultDictionary
+#if DEBUG && os(macOS)
+import OSLog
+#endif
 
 public final class SegmentsManager {
     private static let textReplacer = TextReplacer.withDefaultEmojiDictionary()
+
+    #if DEBUG && os(macOS)
+    private static let zenzaiLogger = Logger(subsystem: "dev.ensan.inputmethod.azooKeyMac", category: "ZenzaiDiagnostics")
+    private var lastLoggedZenzaiStatus: String?
+    #endif
 
     public init(
         kanaKanjiConverter: KanaKanjiConverter,
@@ -168,7 +176,7 @@ public final class SegmentsManager {
             return .off
         }
         return .on(
-            weight: self.resourcesDirectoryURL.appendingPathComponent("ggml-model-Q5_K_M.gguf", isDirectory: false),
+            weight: self.zenzaiModelResourceURL,
             inferenceLimit: Config.ZenzaiInferenceLimit().value,
             requestRichCandidates: requestRichCandidates,
             personalizationMode: self.zenzaiPersonalizationMode,
@@ -181,6 +189,10 @@ public final class SegmentsManager {
                     )
             )
         )
+    }
+
+    private var zenzaiModelResourceURL: URL {
+        self.resourcesDirectoryURL.appendingPathComponent("ggml-model-Q5_K_M.gguf", isDirectory: false)
     }
 
     private var resourcesDirectoryURL: URL {
@@ -563,7 +575,7 @@ public final class SegmentsManager {
         let leftSideContext = forcedLeftSideContext ?? self.getCleanLeftSideContext(maxCount: ContextLength.conversion)
         let rightSideContext = forcedRightSideContext ?? self.getCleanRightSideContext(maxCount: ContextLength.conversion)
         let result = self.withConverter { converter in
-            converter.requestCandidates(
+            let candidates = converter.requestCandidates(
                 self.composingText,
                 options: options(
                     leftSideContext: leftSideContext,
@@ -573,9 +585,42 @@ public final class SegmentsManager {
                     requireEnglishPrediction: Config.DebugPredictiveTyping().value ? .manualMix : .disabled
                 )
             )
+            #if DEBUG && os(macOS)
+            self.logZenzaiModelLoad(converter.zenzStatus)
+            #endif
+            return candidates
         }
         self.rawCandidates = result
     }
+
+    #if DEBUG && os(macOS)
+    private func logZenzaiModelLoad(_ status: String) {
+        guard self.context.useZenzai, !status.isEmpty, status != self.lastLoggedZenzaiStatus else {
+            return
+        }
+        self.lastLoggedZenzaiStatus = status
+
+        // Desktop はモデル URL を相対 URL のまま渡し、AZKKC 側で absoluteURL に解決する。
+        let resourceURL = self.zenzaiModelResourceURL
+        let relativePath = resourceURL.path(percentEncoded: false)
+        let absolutePath = resourceURL.absoluteURL.path(percentEncoded: false)
+        let workingDirectory = FileManager.default.currentDirectoryPath
+        Self.zenzaiLogger.notice(
+            "Zenzai model paths: passedURL=\(resourceURL.absoluteString, privacy: .public) baseURL=\(resourceURL.baseURL?.absoluteString ?? "nil", privacy: .public) path=\(relativePath, privacy: .public) absolutePath=\(absolutePath, privacy: .public) cwd=\(workingDirectory, privacy: .public)"
+        )
+
+        let attributes = try? resourceURL.resourceValues(forKeys: [.fileSizeKey, .isReadableKey])
+        let bytes = attributes?.fileSize ?? -1
+        if status == "load \(resourceURL.absoluteString)" {
+            Self.zenzaiLogger.notice("Zenzai model loaded: \(absolutePath, privacy: .public) bytes=\(bytes)")
+        } else {
+            let readable = attributes?.isReadable == true
+            Self.zenzaiLogger.error(
+                "Zenzai model load failed: \(status, privacy: .public) bytes=\(bytes) readable=\(readable)"
+            )
+        }
+    }
+    #endif
 
     @MainActor public func update(requestRichCandidates: Bool) {
         self.updateRawCandidate(requestRichCandidates: requestRichCandidates)
