@@ -1,8 +1,16 @@
 import Foundation
 import KanaKanjiConverterModuleWithDefaultDictionary
+#if DEBUG && os(macOS)
+import OSLog
+#endif
 
 public final class SegmentsManager {
     private static let textReplacer = TextReplacer.withDefaultEmojiDictionary()
+
+    #if DEBUG && os(macOS)
+    private static let zenzaiLogger = Logger(subsystem: "dev.ensan.inputmethod.azooKeyMac", category: "ZenzaiDiagnostics")
+    private var lastLoggedZenzaiStatus: String?
+    #endif
 
     public init(
         kanaKanjiConverter: KanaKanjiConverter,
@@ -168,9 +176,7 @@ public final class SegmentsManager {
             return .off
         }
         return .on(
-            weight: self.resourcesDirectoryURL
-                .appendingPathComponent("ggml-model-Q5_K_M.gguf", isDirectory: false)
-                .absoluteURL,
+            weight: self.zenzaiModelURL,
             inferenceLimit: Config.ZenzaiInferenceLimit().value,
             requestRichCandidates: requestRichCandidates,
             personalizationMode: self.zenzaiPersonalizationMode,
@@ -183,6 +189,12 @@ public final class SegmentsManager {
                     )
             )
         )
+    }
+
+    private var zenzaiModelURL: URL {
+        self.resourcesDirectoryURL
+            .appendingPathComponent("ggml-model-Q5_K_M.gguf", isDirectory: false)
+            .absoluteURL
     }
 
     private var resourcesDirectoryURL: URL {
@@ -565,19 +577,72 @@ public final class SegmentsManager {
         let leftSideContext = forcedLeftSideContext ?? self.getCleanLeftSideContext(maxCount: ContextLength.conversion)
         let rightSideContext = forcedRightSideContext ?? self.getCleanRightSideContext(maxCount: ContextLength.conversion)
         let result = self.withConverter { converter in
-            converter.requestCandidates(
-                self.composingText,
-                options: options(
-                    leftSideContext: leftSideContext,
-                    rightSideContext: rightSideContext,
-                    requestRichCandidates: requestRichCandidates,
-                    requireJapanesePrediction: Config.DebugPredictiveTyping().value ? .manualMix : .disabled,
-                    requireEnglishPrediction: Config.DebugPredictiveTyping().value ? .manualMix : .disabled
-                )
+            let requestOptions = options(
+                leftSideContext: leftSideContext,
+                rightSideContext: rightSideContext,
+                requestRichCandidates: requestRichCandidates,
+                requireJapanesePrediction: Config.DebugPredictiveTyping().value ? .manualMix : .disabled,
+                requireEnglishPrediction: Config.DebugPredictiveTyping().value ? .manualMix : .disabled
             )
+            let candidates = converter.requestCandidates(self.composingText, options: requestOptions)
+            #if DEBUG && os(macOS)
+            self.logZenzaiDiagnostics(
+                status: converter.zenzStatus,
+                firstCandidate: candidates.mainResults.first,
+                learningType: requestOptions.learningType,
+                requestRichCandidates: requestRichCandidates
+            )
+            #endif
+            return candidates
         }
         self.rawCandidates = result
     }
+
+    #if DEBUG && os(macOS)
+    private func logZenzaiDiagnostics(
+        status: String,
+        firstCandidate: Candidate?,
+        learningType: LearningType,
+        requestRichCandidates: Bool
+    ) {
+        guard self.context.useZenzai, !status.isEmpty else {
+            return
+        }
+        let modelURL = self.zenzaiModelURL
+        let loadedStatus = "load \(modelURL.absoluteString)"
+        let modelLoaded = status == loadedStatus
+        if status != self.lastLoggedZenzaiStatus {
+            self.lastLoggedZenzaiStatus = status
+            let attributes = try? modelURL.resourceValues(forKeys: [.fileSizeKey, .isReadableKey])
+            let bytes = attributes?.fileSize ?? -1
+            let readable = attributes?.isReadable == true
+            if modelLoaded {
+                Self.zenzaiLogger.notice("Zenzai model loaded: \(modelURL.path, privacy: .public) bytes=\(bytes)")
+            } else {
+                Self.zenzaiLogger.error(
+                    "Zenzai model load failed: \(status, privacy: .public) bytes=\(bytes) readable=\(readable)"
+                )
+            }
+        }
+
+        let reading = self.composingText.convertTarget
+        guard reading == "ついかしたい" || reading == "ついかしたいです" else {
+            return
+        }
+        let candidate = switch firstCandidate?.text {
+        case "追加したい": "追加したい"
+        case "追加慕い": "追加慕い"
+        case "追加したいです": "追加したいです"
+        case nil: "none"
+        default: "other"
+        }
+        let phase = requestRichCandidates ? "space" : "typing"
+        let learning = String(describing: learningType)
+        Self.zenzaiLogger.notice(
+            "Conversion probe: reading=\(reading, privacy: .public) first=\(candidate, privacy: .public) phase=\(phase, privacy: .public) modelLoaded=\(modelLoaded) learning=\(learning, privacy: .public)"
+        )
+    }
+    #endif
 
     @MainActor public func update(requestRichCandidates: Bool) {
         self.updateRawCandidate(requestRichCandidates: requestRichCandidates)
